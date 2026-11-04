@@ -1,71 +1,62 @@
-import type { Page, Response } from 'patchright'
+import type { ElementHandle, Page, Response } from 'patchright'
 import type { MicrosoftRewardsBot } from '../../../index'
 
 /**
  * 仪表盘积分领取类
  *
- * 通过模拟 Microsoft Rewards 仪表盘上的 "一键领取" Server Action，
- * 一次性领取所有当前可用的仪表盘积分（如每日任务、打卡奖励等）。
+ * 微软 Rewards 改版后的领取流程是「卡片 → 抽屉 → 确认」两步交互：
+ *   1. 首页顶部有「可领取 N 领取」卡片，点击它 → 右侧抽屉打开（先显示"正在加载..."）
+ *   2. 抽屉内出现「N 待领取 领取积分」按钮，点击它 → 积分到账
  *
- * 核心原理：
- *   1. 导航到仪表盘页面，获取认证 Cookie 和 x-deployment-id
- *   2. 构建 Next.js Server Action 所需的请求头
- *   3. 发送 POST 请求，触发积分领取
- *   4. 验证积分变化
- *
- * 回退机制：
- *   当 Server Action 直接请求失败时，回退到浏览器自动化点击方案。
- *   两种路径都会执行积分校验。
+ * 历史坑（别再踩）：
+ *   1. **`utils.randomDelay()` 返回的是 number 不是 Promise**，写成 `await randomDelay(a, b)`
+ *      等于零延迟。正确写法：`await this.bot.utils.wait(this.bot.utils.randomDelay(a, b))`。
+ *   2. 选择器必须用「可领取」而不是宽松的「领取」：页面上方「可用积分 / 上个月赚取的积分: 待领取」
+ *      这类展示卡片同样含"领取"二字，宽松匹配会误点。
+ *   3. 旧的 Next.js Server Action 直调方案已彻底失效，`reportClaimAllPoints` 在页面 JS
+ *      chunk 里已不存在，该路径整段删除。
+ *   4. **2026-11-04：确认按钮不能用 `[role="dialog"] button:has-text("领取积分")` 作用域**。
+ *      实测抽屉打开后 `[role="dialog"]` 与按钮是**并列**关系而不是后代关系，带作用域的选择器
+ *      永远 miss；而页面内「领取积分」按钮是全局唯一的，直接按文案找即可。
+ *   5. **2026-11-04：卡片查找改为轮询等待**。旧实现是固定 `2.5–4s` + 失败后 `3s` 再试一次，
+ *      移动端首次渲染往往 5s 以上才挂出卡片，于是整轮被误判成"暂无可领取积分"（实测 37 次
+ *      全 miss、0 次成功）。
+ *   6. **2026-11-04：点击卡片会偶发不生效**（React Aria pressable），必须按"抽屉里出现可点的
+ *      确认按钮"作为成功判据，最多重试 3 次，不能点一次就放弃。
  */
-
-/** 积分变化信息 */
-interface PointsDelta {
-    gained: number
-    oldBalance: number
-    newBalance: number
-}
 
 export class ClaimDashboardPoints {
     private bot: MicrosoftRewardsBot
     private page: Page
 
-    /** next-action hash —— 标识具体要调用的 Server Action 函数，随部署版本变化 */
-    private nextActionHash: string
-    /** 部署版本 ID —— 从页面响应头或 <script> 标签提取 */
-    private deploymentId: string
+    /** 可领取卡片（新版是 <button>，个别版本可能是 role=button 容器或 <a>） */
+    private static readonly CARD_SELECTORS = [
+        'button:has-text("可领取")',
+        '[role="button"]:has-text("可领取")',
+        'a:has-text("可领取")'
+    ] as const
 
     /**
-     * 默认 next-router-state-tree（URL-encoded）
+     * 抽屉内的确认按钮，文案形如「1,806 待领取 领取积分」
      *
-     * 路由结构：
-     * ```
-     * ["", {"children": ["(nav)", {"children": ["dashboard", {"children": ["__PAGE__", {}, null, null, 0]}}]}]]
-     * ```
-     *
-     * 运行时优先从页面发出的 RSC 请求头中动态提取（见 execute() 中的 request 事件监听），
-     * 仅当提取失败时回退到此硬编码值。
-     * 参考：https://nextjs.org/docs/app/api-reference/functions/server-actions
+     * ⚠️ 不要加 `[role="dialog"]` 作用域（见文件头坑 4）。
      */
-    private static readonly DEFAULT_ROUTER_STATE_TREE =
-        '%5B%22%22%2C%7B%22children%22%3A%5B%22(nav)%22%2C%7B%22children%22%3A%5B%22dashboard%22%2C%7B%22children%22%3A%5B%22__PAGE__%22%2C%7B%7D%2Cnull%2Cnull%2C0%5D%7D%2Cnull%2Cnull%2C0%5D%7D%2Cnull%2Cnull%2C0%5D%7D'
+    private static readonly CONFIRM_SELECTORS = ['button:has-text("领取积分")', 'button:has-text("Claim points")'] as const
 
-    /** 实际的 router state tree —— 优先从页面请求头动态提取，兜底使用硬编码默认值 */
-    private routerStateTree: string = ClaimDashboardPoints.DEFAULT_ROUTER_STATE_TREE
+    /** 卡片等待上限：移动端首次渲染慢，给足 25 秒 */
+    private static readonly CARD_WAIT_MS = 25000
+
+    /** 单次点击卡片后等待抽屉的上限 */
+    private static readonly DRAWER_WAIT_MS = 8000
+
+    /** 点击卡片的最大尝试次数 */
+    private static readonly CARD_CLICK_ATTEMPTS = 3
 
     constructor(bot: MicrosoftRewardsBot, page: Page) {
         this.bot = bot
         this.page = page
-        // 不使用硬编码的 action hash：微软每次重新部署都会更换 Server Action ID，
-        // 固定值早已失效（实测返回 404 "Server action not found." / 409 "Server Action unavailable."）。
-        // 仅当运行时从 JS chunk 动态提取到有效 hash 时才走 Server Action，
-        // 否则直接走页面点击回退方案，避免每次白发一个注定失败的请求。
-        this.nextActionHash = ''
-        this.deploymentId = ''
     }
 
-    /**
-     * 执行仪表盘点数领取
-     */
     async execute(): Promise<void> {
         const isMobile = this.bot.isMobile
         const logger = this.bot.logger
@@ -74,47 +65,11 @@ export class ClaimDashboardPoints {
         logger.info(isMobile, 'CLAIM-DASHBOARD', '开始领取仪表盘积分...')
 
         try {
-            // 步骤 1: 导航前注册拦截器，用于动态提取 Next.js 运行参数
-            //
-            // 1a. JS chunk 拦截 —— 提取 Server Action hash
-            // hash 位于 createServerReference("...", ..., "reportClaimAllPoints") 中
-            const capturedHash = { value: '' }
-            await this.page.route('**/_next/static/chunks/*.js', async route => {
-                try {
-                    const response = await route.fetch()
-                    const body = await response.text()
-                    const match = body.match(/createServerReference\("([0-9a-f]{40,})".*?"reportClaimAllPoints"\)/)
-                    if (match?.[1]) capturedHash.value = match[1]
-                    await route.fulfill({ status: response.status(), headers: response.headers(), body })
-                } catch {
-                    await route.continue()
-                }
-            })
-
-            // 1b. RSC 请求监听 —— 提取真实的 router state tree
-            // 页面导航时浏览器会自动发出 RSC 预取请求（URL 含 _rsc 参数），
-            // 其请求头中包含 next-router-state-tree。截获此值比硬编码更健壮
-            const capturedRouterState = { value: '' }
-            const onRequest = (req: any) => {
-                if (!capturedRouterState.value && req.url().includes('_rsc=')) {
-                    const rst = req.headers()['next-router-state-tree']
-                    if (rst) capturedRouterState.value = rst
-                }
-            }
-            this.page.on('request', onRequest)
-
-            // 步骤 2: 导航到仪表盘页面
-            const dashUrl = this.buildDashboardUrl()
-            logger.debug(isMobile, 'CLAIM-DASHBOARD', `导航到仪表盘: ${dashUrl}`)
-
-            const response: Response | null = await this.page.goto(dashUrl, {
+            const response: Response | null = await this.page.goto(this.buildDashboardUrl(), {
                 waitUntil: 'domcontentloaded'
             })
 
-            // 检查响应状态码，避免认证过期 / IP 受限等场景下静默失败
             if (response && response.status() >= 400) {
-                await this.page.unroute('**/_next/static/chunks/*.js').catch(() => {})
-                this.page.off('request', onRequest)
                 logger.warn(
                     isMobile,
                     'CLAIM-DASHBOARD',
@@ -123,62 +78,54 @@ export class ClaimDashboardPoints {
                 return
             }
 
-            // 等待页面完全加载（确保 React 组件与 JS chunk 均已加载）
-            await this.bot.utils.randomDelay(2000, 4000)
+            logger.debug(isMobile, 'CLAIM-DASHBOARD', `仪表盘已打开 | ${this.page.url()}`)
 
-            // 步骤 3: 清理拦截器（后续不再需要）
-            await this.page.unroute('**/_next/static/chunks/*.js').catch(() => {})
-            this.page.off('request', onRequest)
-
-            // 步骤 4: 提取部署版本 ID
-            this.deploymentId = await this.extractDeploymentId(response)
-
-            // 步骤 5: 应用动态提取的值
-            if (capturedHash.value) {
-                this.nextActionHash = capturedHash.value
-                logger.debug(
-                    isMobile,
-                    'CLAIM-DASHBOARD',
-                    `从JS动态提取到 action hash: ${capturedHash.value.slice(0, 20)}...`
-                )
-            } else {
-                logger.debug(
-                    isMobile,
-                    'CLAIM-DASHBOARD',
-                    `                    未从JS提取到 action hash，使用硬编码默认值: ${this.nextActionHash.slice(0, 20)}...`
-                )
-            }
-
-            if (capturedRouterState.value) {
-                this.routerStateTree = capturedRouterState.value
-                logger.debug(
-                    isMobile,
-                    'CLAIM-DASHBOARD',
-                    `从RSC请求头动态提取到 router state tree: ${capturedRouterState.value.slice(0, 60)}...`
-                )
-            } else {
-                logger.debug(isMobile, 'CLAIM-DASHBOARD', '未提取到 router state tree，使用硬编码默认值')
-            }
-
-            // 步骤 6: 记录领取前积分
             const oldBalance = this.bot.userData.currentPoints
-            logger.debug(isMobile, 'CLAIM-DASHBOARD', `领取前积分: ${oldBalance}`)
 
-            // 步骤 7: 尝试 Server Action 领取
-            const serverActionResult = await this.sendServerAction()
-            if (serverActionResult) {
-                // Server Action 成功，验证积分变化
-                await this.verifyAndRecordPoints(oldBalance, 'Server Action')
-            } else {
-                // Server Action 失败，回退到页面点击
-                logger.warn(isMobile, 'CLAIM-DASHBOARD', 'Server Action 请求失败，使用页面交互回退方案...')
-                const clickSucceeded = await this.claimViaClick()
-                if (clickSucceeded) {
-                    await this.verifyAndRecordPoints(oldBalance, '页面点击')
-                } else {
-                    logger.warn(isMobile, 'CLAIM-DASHBOARD', '所有领取方式均失败')
-                }
+            // 轮询等待卡片挂出（坑 5）
+            const card = await this.waitForClaimCard(ClaimDashboardPoints.CARD_WAIT_MS)
+
+            if (!card) {
+                logger.info(
+                    isMobile,
+                    'CLAIM-DASHBOARD',
+                    `仪表盘暂无可领取积分 | 余额=${oldBalance} | ${accountEmail} | ${await this.describePage()}`
+                )
+                return
             }
+
+            const cardText = await this.readText(card)
+            const claimable = this.parseClaimablePoints(cardText)
+
+            // 卡片在「可领取 0」时依然渲染，且抽屉里的确认按钮是 disabled 的，
+            // 直接跳过，避免白点一次并等满超时。
+            if (claimable === 0) {
+                logger.info(
+                    isMobile,
+                    'CLAIM-DASHBOARD',
+                    `可领取积分为 0，跳过 | 余额=${oldBalance} | ${accountEmail}`
+                )
+                return
+            }
+
+            logger.info(isMobile, 'CLAIM-DASHBOARD', `发现可领取卡片: "${cardText}"`)
+
+            // 点开抽屉并拿到可用的确认按钮（坑 6：允许重试）
+            const confirm = await this.openDrawerAndGetConfirm(card)
+            if (!confirm) {
+                logger.warn(isMobile, 'CLAIM-DASHBOARD', '抽屉内未出现"领取积分"按钮，放弃本次领取')
+                await this.closeDrawer()
+                return
+            }
+
+            const confirmText = await this.readText(confirm)
+            logger.info(isMobile, 'CLAIM-DASHBOARD', `点击领取按钮: "${confirmText}"`)
+
+            await confirm.click({ timeout: 10000 })
+            await this.bot.utils.wait(this.bot.utils.randomDelay(1500, 2500))
+
+            await this.verifyAndRecordPoints(oldBalance)
+            await this.closeDrawer()
         } catch (error) {
             logger.error(
                 isMobile,
@@ -188,20 +135,158 @@ export class ClaimDashboardPoints {
         }
     }
 
+    /** 轮询等待可领取卡片，最长 timeoutMs */
+    private async waitForClaimCard(timeoutMs: number): Promise<ElementHandle | null> {
+        const deadline = Date.now() + timeoutMs
+
+        while (Date.now() < deadline) {
+            const card = await this.findClaimCard()
+            if (card) return card
+            await this.bot.utils.wait(500)
+        }
+
+        return null
+    }
+
+    /** 查找可领取卡片（可见才返回） */
+    private async findClaimCard(): Promise<ElementHandle | null> {
+        for (const selector of ClaimDashboardPoints.CARD_SELECTORS) {
+            const el = await this.page.$(selector).catch(() => null)
+            if (!el) continue
+            const visible = await el.isVisible().catch(() => false)
+            if (visible) return el
+        }
+        return null
+    }
+
+    /**
+     * 点开抽屉并返回可用的确认按钮
+     *
+     * 点击卡片偶尔不生效（React Aria pressable），所以这里按"抽屉里出现 enabled 的确认按钮"
+     * 作为成功判据重试；aria-expanded 只作为辅助信号，不作为唯一依据。
+     */
+    private async openDrawerAndGetConfirm(card: ElementHandle): Promise<ElementHandle | null> {
+        const isMobile = this.bot.isMobile
+        const logger = this.bot.logger
+
+        for (let attempt = 1; attempt <= ClaimDashboardPoints.CARD_CLICK_ATTEMPTS; attempt++) {
+            // 已展开（上一轮其实点开了）就不必再点
+            const expanded = await card.getAttribute('aria-expanded').catch(() => null)
+            if (expanded !== 'true') {
+                await card.click({ timeout: 10000 }).catch(() => {})
+            }
+
+            const confirm = await this.waitForConfirmButton(ClaimDashboardPoints.DRAWER_WAIT_MS)
+            if (confirm) return confirm
+
+            if (attempt < ClaimDashboardPoints.CARD_CLICK_ATTEMPTS) {
+                logger.debug(
+                    isMobile,
+                    'CLAIM-DASHBOARD',
+                    `抽屉未出现可点的确认按钮（第 ${attempt}/${ClaimDashboardPoints.CARD_CLICK_ATTEMPTS} 次点击），重试`
+                )
+                await this.bot.utils.wait(this.bot.utils.randomDelay(1200, 2000))
+            }
+        }
+
+        return null
+    }
+
+    /**
+     * 等待抽屉里的确认按钮真正可用
+     *
+     * 抽屉是先挂一个"正在加载..."的骨架再渲染内容的，所以不能只看选择器命中，
+     * 还必须排除加载态，否则会点到空壳。
+     */
+    private async waitForConfirmButton(timeoutMs: number): Promise<ElementHandle | null> {
+        const deadline = Date.now() + timeoutMs
+
+        while (Date.now() < deadline) {
+            for (const selector of ClaimDashboardPoints.CONFIRM_SELECTORS) {
+                const el = await this.page.$(selector).catch(() => null)
+                if (!el) continue
+
+                const visible = await el.isVisible().catch(() => false)
+                if (!visible) continue
+
+                const enabled = await el.isEnabled().catch(() => false)
+                if (!enabled) continue
+
+                const text = await this.readText(el)
+                if (text.includes('正在加载') || text.toLowerCase().includes('loading')) continue
+
+                return el
+            }
+
+            await this.bot.utils.wait(300)
+        }
+
+        return null
+    }
+
+    /** 关闭抽屉，避免影响后续步骤（打不开也不影响主流程） */
+    private async closeDrawer(): Promise<void> {
+        try {
+            await this.page.keyboard.press('Escape').catch(() => {})
+            await this.bot.utils.wait(500)
+
+            const closeBtn = await this.page.$('[role="dialog"] button[aria-label="关闭"]').catch(() => null)
+            if (closeBtn) {
+                const visible = await closeBtn.isVisible().catch(() => false)
+                if (visible) {
+                    await closeBtn.click({ timeout: 3000 }).catch(() => {})
+                    await this.bot.utils.wait(400)
+                }
+            }
+        } catch {
+            // 关闭失败不影响已完成的领取
+        }
+    }
+
+    /** 找不到卡片时打一条可用于排查的页面状态 */
+    private async describePage(): Promise<string> {
+        try {
+            const info = await this.page.evaluate(() => {
+                const text = document.body ? document.body.innerText : ''
+                return {
+                    title: document.title,
+                    path: location.pathname,
+                    hasClaimableText: text.includes('可领取'),
+                    head: text.replace(/\s+/g, ' ').slice(0, 80)
+                }
+            })
+            return `title="${info.title}" path=${info.path} hasClaimableText=${info.hasClaimableText} head="${info.head}"`
+        } catch {
+            return '页面诊断不可用（page 已关闭）'
+        }
+    }
+
+    /** 从卡片文案「可领取 N 领取」里解析出可领取积分数；解析不到返回 null */
+    private parseClaimablePoints(text: string): number | null {
+        const match = text.match(/可领取\s*([\d,]+)/)
+        if (!match?.[1]) return null
+        const value = Number(match[1].replace(/,/g, ''))
+        return Number.isFinite(value) ? value : null
+    }
+
+    private async readText(el: ElementHandle): Promise<string> {
+        return (await el.innerText().catch(() => '')).trim().replace(/\s+/g, ' ')
+    }
+
     /**
      * 验证积分变化并更新 bot.userData
      *
-     * 由于积分可能延迟到账，使用重试机制：
-     * 首次查询 + 最多 2 次重试（每次间隔 3~5 秒）
+     * 积分到账有延迟，因此重试 3 次、每次之间真正等待 3~5 秒。
      */
-    private async verifyAndRecordPoints(oldBalance: number, source: string): Promise<void> {
+    private async verifyAndRecordPoints(oldBalance: number): Promise<void> {
         const isMobile = this.bot.isMobile
         const logger = this.bot.logger
         const accountEmail = this.bot.userData.userName
 
         for (let attempt = 0; attempt < 3; attempt++) {
             try {
-                await this.bot.utils.randomDelay(attempt === 0 ? 1000 : 3000, attempt === 0 ? 2000 : 5000)
+                const waitMs = attempt === 0 ? this.bot.utils.randomDelay(1000, 2000) : this.bot.utils.randomDelay(3000, 5000)
+                await this.bot.utils.wait(waitMs)
 
                 const newBalance = await this.bot.browser.func.getCurrentPoints()
                 const gained = newBalance - oldBalance
@@ -212,7 +297,7 @@ export class ClaimDashboardPoints {
                     logger.info(
                         isMobile,
                         'CLAIM-DASHBOARD',
-                        `成功领取仪表盘积分 (${source}) | +${gained} | ${oldBalance} → ${newBalance} | ${accountEmail}`,
+                        `成功领取仪表盘积分 | +${gained} | ${oldBalance} → ${newBalance} | ${accountEmail}`,
                         'green'
                     )
                     return
@@ -230,307 +315,17 @@ export class ClaimDashboardPoints {
             }
         }
 
-        // 所有重试后仍无积分变化
         logger.info(
             isMobile,
             'CLAIM-DASHBOARD',
-            `仪表盘无可领取积分 (${source}) | 余额=${oldBalance} | ${accountEmail}`
+            `已点击领取但余额未变化 | 余额=${oldBalance} | ${accountEmail}`
         )
     }
 
-    /**
-     * 构建仪表盘 URL（带区域参数）
-     */
+    /** 构建仪表盘 URL（带区域参数） */
     private buildDashboardUrl(): string {
         const geoLocale = this.bot.userData.geoLocale ?? 'CN'
         const langCode = this.bot.userData.langCode ?? 'zh-hans'
         return `https://rewards.bing.com/dashboard?ssp=1&safesearch=moderate&setlang=${langCode}&cc=${geoLocale.toUpperCase()}&ensearch=0&PC=SANSAAND`
-    }
-
-    /**
-     * 从页面中提取部署版本 ID (x-deployment-id)
-     *
-     * 来源优先级：
-     *   1. 导航响应的 x-nextjs-deployment-id 响应头（最可靠）
-     *   2. <script> 标签的 dpl 查询参数
-     *   3. 配置中的默认值
-     */
-    private async extractDeploymentId(navResponse: Response | null): Promise<string> {
-        const logger = this.bot.logger
-        const isMobile = this.bot.isMobile
-
-        // 方法 1: 从导航响应头获取
-        if (navResponse) {
-            try {
-                const headers = navResponse.headers()
-                const dplFromHeaders = headers['x-nextjs-deployment-id']
-                if (dplFromHeaders) {
-                    logger.debug(isMobile, 'CLAIM-DASHBOARD', `从响应头提取到部署 ID: ${dplFromHeaders}`)
-                    return dplFromHeaders
-                }
-            } catch (e) {
-                logger.debug(
-                    isMobile,
-                    'CLAIM-DASHBOARD',
-                    `从响应头提取部署 ID 失败: ${e instanceof Error ? e.message : String(e)}`
-                )
-            }
-        }
-
-        // 方法 2: 从已加载的 script 标签提取
-        try {
-            const dplFromScripts = await this.page.evaluate(() => {
-                const scripts = document.querySelectorAll('script[src]')
-                for (const script of scripts) {
-                    const src = script.getAttribute('src') ?? ''
-                    const match = src.match(/[?&]dpl=([^&]+)/)
-                    if (match?.[1]) {
-                        return match[1]
-                    }
-                }
-                return null
-            })
-
-            if (dplFromScripts) {
-                logger.debug(isMobile, 'CLAIM-DASHBOARD', `从页面 script 提取到部署 ID: ${dplFromScripts}`)
-                return dplFromScripts
-            }
-        } catch (e) {
-            logger.debug(
-                isMobile,
-                'CLAIM-DASHBOARD',
-                `从页面提取部署 ID 失败: ${e instanceof Error ? e.message : String(e)}`
-            )
-        }
-
-        return ''
-    }
-
-    /**
-     * 尝试通过页面点击来触发积分领取（回退方案）
-     *
-     * 当 Server Action 直接请求失败时，回退到浏览器自动化方案：
-     * 查找页面上的领取按钮并点击。
-     *
-     * @returns 是否成功找到并点击了至少一个按钮
-     */
-    private async claimViaClick(): Promise<boolean> {
-        const isMobile = this.bot.isMobile
-        const logger = this.bot.logger
-
-        logger.info(isMobile, 'CLAIM-DASHBOARD', '使用页面交互方式领取积分...')
-
-        try {
-            // 尝试常见的领取按钮选择器（按可靠性排序）
-            const claimSelectors = [
-                'button[aria-label*="领取"]',
-                'button[aria-label*="Claim"]',
-                'button[aria-label*="collect"]',
-                'button:has-text("领取")',
-                'button:has-text("Claim")',
-                'button:has-text("Collect")',
-                '[data-react-aria-pressable="true"]:has-text("领取")',
-                '[data-react-aria-pressable="true"]:has-text("Claim")',
-                '[role="button"]:has-text("领取")',
-                '[role="button"]:has-text("Claim")'
-            ]
-
-            for (const selector of claimSelectors) {
-                try {
-                    // 使用 $ (querySelector) 取第一个可见元素，避免 $$ + 逐个 isVisible()
-                    const button = await this.page.$(selector)
-                    if (button) {
-                        try {
-                            const visible = await button.isVisible()
-                            if (visible) {
-                                logger.debug(isMobile, 'CLAIM-DASHBOARD', `点击按钮: ${selector}`)
-                                await button.click()
-                                await this.bot.utils.randomDelay(2000, 4000)
-
-                                // 检查是否有抽屉内的 CTA 按钮需要二次点击
-                                // 仪表盘领取流程为两步:点击"可领取"卡片 → 抽屉打开 →
-                                // 点击抽屉内"领取积分"按钮完成领取
-                                await this.tryClickDrawerCta()
-
-                                return true
-                            }
-                        } catch {
-                            // ElementHandle 可能已过时，继续下一个选择器
-                        }
-                    }
-                } catch {
-                    // 选择器不匹配，继续尝试下一个
-                }
-            }
-
-            logger.warn(isMobile, 'CLAIM-DASHBOARD', '未找到可点击的领取按钮')
-            return false
-        } catch (error) {
-            logger.error(
-                isMobile,
-                'CLAIM-DASHBOARD',
-                `页面交互领取失败: ${error instanceof Error ? error.message : String(error)}`
-            )
-            return false
-        }
-    }
-
-    /**
-     * 尝试点击抽屉内的"领取积分" CTA 按钮（二次点击）
-     *
-     * 仪表盘领取流程为两步交互：
-     *   1. 点击"可领取"卡片 → 打开右侧抽屉
-     *   2. 点击抽屉内"领取积分"按钮 → 完成领取
-     *
-     * 本方法用于步骤 2，在 claimViaClick 完成第一步点击后被调用。
-     */
-    private async tryClickDrawerCta(): Promise<void> {
-        const isMobile = this.bot.isMobile
-        const logger = this.bot.logger
-
-        // 抽屉确认按钮文案随界面语言变化，不能只匹配中文：
-        //   zh-hans: "领取积分"  |  en: "Claim points"
-        // 优先在 dialog 作用域内查找，避免命中抽屉外的同名元素。
-        const drawerCtaSelectors = [
-            '[role="dialog"] button:has-text("领取积分")',
-            '[role="dialog"] button:has-text("Claim points")',
-            'button:has-text("领取积分")',
-            'button:has-text("Claim points")',
-            '[role="button"]:has-text("领取积分")',
-            '[role="button"]:has-text("Claim points")',
-            '[data-react-aria-pressable="true"]:has-text("领取积分")',
-            '[data-react-aria-pressable="true"]:has-text("Claim points")'
-        ]
-
-        // 等待抽屉动画渲染
-        await this.bot.utils.randomDelay(1500, 2500)
-
-        for (const selector of drawerCtaSelectors) {
-            try {
-                const btn = await this.page.$(selector)
-                if (btn) {
-                    const visible = await btn.isVisible()
-                    if (visible) {
-                        logger.debug(isMobile, 'CLAIM-DASHBOARD', `点击抽屉CTA: ${selector}`)
-                        await btn.click()
-                        await this.bot.utils.randomDelay(2000, 3500)
-                        return
-                    }
-                }
-            } catch {
-                // 选择器不匹配或元素已消失，继续尝试下一个
-            }
-        }
-    }
-
-    /**
-     * 发送 Next.js Server Action 请求来领取积分
-     *
-     * 模拟从 HAR 抓包中提取的请求格式：
-     *   POST /dashboard?...
-     *   Headers: next-action, next-router-state-tree, x-deployment-id
-     *   Body: []
-     *
-     * @returns true 表示请求成功（200 且无错误标记）
-     */
-    private async sendServerAction(): Promise<boolean> {
-        const isMobile = this.bot.isMobile
-        const logger = this.bot.logger
-
-        try {
-            const dashUrl = this.buildDashboardUrl()
-
-            // 构建请求头，尽可能模拟真实浏览器行为
-            const headers: Record<string, string> = {
-                'next-action': this.nextActionHash,
-                'next-router-state-tree': this.routerStateTree,
-                'content-type': 'text/plain;charset=UTF-8',
-                accept: 'text/x-component',
-                origin: 'https://rewards.bing.com',
-                referer: dashUrl
-            }
-
-            if (this.deploymentId) {
-                headers['x-deployment-id'] = this.deploymentId
-            }
-
-            // 没有 action hash 就不可能成功：deploymentId 只用于请求头，无法替代 next-action。
-            // 此时直接跳过，交由页面点击回退方案处理。
-            if (!this.nextActionHash) {
-                logger.debug(isMobile, 'CLAIM-DASHBOARD', '未获取到有效的 Server Action hash，跳过 Server Action 路径')
-                return false
-            }
-
-            logger.debug(
-                isMobile,
-                'CLAIM-DASHBOARD',
-                `发送 Server Action 请求 | hash=${this.nextActionHash.slice(0, 16)}... | dpl=${this.deploymentId}`
-            )
-
-            // 使用 page.evaluate + fetch 在浏览器上下文中发送请求
-            // 这样可以自动携带 Cookie，避免跨域问题
-            const result = await this.page.evaluate(
-                async ({ url, headers, body }) => {
-                    try {
-                        const response = await fetch(url, {
-                            method: 'POST',
-                            headers,
-                            body,
-                            credentials: 'include'
-                        })
-
-                        const text = await response.text()
-                        return {
-                            ok: response.ok,
-                            status: response.status,
-                            body: text.slice(0, 500)
-                        }
-                    } catch (err) {
-                        return {
-                            ok: false,
-                            status: 0,
-                            body: err instanceof Error ? err.message : String(err)
-                        }
-                    }
-                },
-                {
-                    url: dashUrl,
-                    headers,
-                    body: '[]'
-                }
-            )
-
-            logger.debug(
-                isMobile,
-                'CLAIM-DASHBOARD',
-                `Server Action 响应 | ok=${result.ok} | status=${result.status} | body=${result.body.slice(0, 100)}`
-            )
-
-            if (!result.ok) {
-                return false
-            }
-
-            // Next.js Server Action 即使失败也可能返回 200 + text/x-component（错误编码在 RSC 流中）
-            // 因此需要做负向检查：排除明显的错误标记
-            const lowerBody = result.body.toLowerCase()
-            const errorPatterns = ['"error":', '"message":', '"rsc_error"', 'already claimed', 'already redeemed']
-            if (errorPatterns.some(p => lowerBody.includes(p))) {
-                logger.debug(
-                    isMobile,
-                    'CLAIM-DASHBOARD',
-                    `Server Action 响应包含错误标记 | body=${result.body.slice(0, 200)}`
-                )
-                return false
-            }
-
-            return true
-        } catch (error) {
-            logger.error(
-                isMobile,
-                'CLAIM-DASHBOARD',
-                `Server Action 请求异常: ${error instanceof Error ? error.message : String(error)}`
-            )
-            return false
-        }
     }
 }

@@ -75,81 +75,22 @@ export class Login {
         this.recoveryLogin = new RecoveryLogin(this.bot)
     }
 
-    async login(page: Page, account: Account) {
+    async login(page: Page, account: Account): Promise<void> {
+        // 兜底超时：2026-10-27 出现过登录流程卡死 6 小时 16 分、期间零进度日志，
+        // 最终被 run_daily.sh 的 8 小时总超时强杀，连带该账号当天完全没跑。
+        // 正常登录只需几秒到几十秒，这里给整个流程一个硬上限，超时则关页面快速失败。
+        const timeoutMinutes = 20
+        let timer: ReturnType<typeof setTimeout> | undefined
+
+        const timeoutPromise = new Promise<never>((_, reject) => {
+            timer = setTimeout(() => {
+                page.close().catch(() => {})
+                reject(new Error(`登录流程超时（${timeoutMinutes} 分钟），已强制中止`))
+            }, timeoutMinutes * 60_000)
+        })
+
         try {
-            this.bot.logger.info(this.bot.isMobile, 'LOGIN', '开始登录流程')
-
-            await page
-                .goto('https://rewards.bing.com/createuser?idru=%2F&userScenarioId=anonsignin', {
-                    waitUntil: 'domcontentloaded'
-                })
-                .catch(() => {})
-            await this.bot.utils.wait(2000)
-            await this.bot.browser.utils.reloadBadPage(page)
-            await this.bot.browser.utils.disableFido(page)
-
-            const maxIterations = 25
-            let iteration = 0
-            let previousState: LoginState = 'UNKNOWN'
-            let sameStateCount = 0
-
-            while (iteration < maxIterations) {
-                if (page.isClosed()) throw new Error('页面意外关闭')
-
-                iteration++
-                this.bot.logger.debug(this.bot.isMobile, 'LOGIN', `状态检查迭代 ${iteration}/${maxIterations}`)
-
-                const state = await this.detectCurrentState(page, account)
-                this.bot.logger.debug(this.bot.isMobile, 'LOGIN', `当前状态: ${state}`)
-
-                if (state !== previousState && previousState !== 'UNKNOWN') {
-                    this.bot.logger.info(this.bot.isMobile, 'LOGIN', `状态转换: ${previousState} → ${state}`)
-                }
-
-                if (state === previousState && state !== 'LOGGED_IN') {
-                    sameStateCount++
-                    // UNKNOWN 状态使用更高的阈值（6次），其他状态保持4次
-                    const staleThreshold = state === 'UNKNOWN' ? 6 : 4
-                    this.bot.logger.debug(
-                        this.bot.isMobile,
-                        'LOGIN',
-                        `相同状态计数: ${sameStateCount}/${staleThreshold} 状态为 "${state}"`
-                    )
-                    if (sameStateCount >= staleThreshold) {
-                        this.bot.logger.warn(
-                            this.bot.isMobile,
-                            'LOGIN',
-                            `在状态 "${state}" 停滞${staleThreshold}次循环，刷新页面`
-                        )
-                        await page.reload({ waitUntil: 'domcontentloaded' })
-                        await this.bot.utils.wait(3000)
-                        sameStateCount = 0
-                        previousState = 'UNKNOWN'
-                        continue
-                    }
-                } else {
-                    sameStateCount = 0
-                }
-                previousState = state
-
-                if (state === 'LOGGED_IN') {
-                    this.bot.logger.info(this.bot.isMobile, 'LOGIN', '登录成功')
-                    break
-                }
-
-                const shouldContinue = await this.handleState(state, page, account)
-                if (!shouldContinue) {
-                    throw new Error(`登录失败或中止于状态: ${state}`)
-                }
-
-                await this.bot.utils.wait(1000)
-            }
-
-            if (iteration >= maxIterations) {
-                throw new Error('登录超时: 超过最大迭代次数')
-            }
-
-            await this.finalizeLogin(page, account.email)
+            await Promise.race([this.performLogin(page, account), timeoutPromise])
         } catch (error) {
             this.bot.logger.error(
                 this.bot.isMobile,
@@ -157,7 +98,85 @@ export class Login {
                 `致命错误: ${error instanceof Error ? error.message : String(error)}`
             )
             throw error
+        } finally {
+            if (timer) clearTimeout(timer)
         }
+    }
+
+    private async performLogin(page: Page, account: Account): Promise<void> {
+        this.bot.logger.info(this.bot.isMobile, 'LOGIN', '开始登录流程')
+
+        await page
+            .goto('https://rewards.bing.com/createuser?idru=%2F&userScenarioId=anonsignin', {
+                waitUntil: 'domcontentloaded'
+            })
+            .catch(() => {})
+        await this.bot.utils.wait(2000)
+        await this.bot.browser.utils.reloadBadPage(page)
+        await this.bot.browser.utils.disableFido(page)
+
+        const maxIterations = 25
+        let iteration = 0
+        let previousState: LoginState = 'UNKNOWN'
+        let sameStateCount = 0
+
+        while (iteration < maxIterations) {
+            if (page.isClosed()) throw new Error('页面意外关闭')
+
+            iteration++
+            this.bot.logger.debug(this.bot.isMobile, 'LOGIN', `状态检查迭代 ${iteration}/${maxIterations}`)
+
+            const state = await this.detectCurrentState(page, account)
+            this.bot.logger.debug(this.bot.isMobile, 'LOGIN', `当前状态: ${state}`)
+
+            if (state !== previousState && previousState !== 'UNKNOWN') {
+                this.bot.logger.info(this.bot.isMobile, 'LOGIN', `状态转换: ${previousState} → ${state}`)
+            }
+
+            if (state === previousState && state !== 'LOGGED_IN') {
+                sameStateCount++
+                // UNKNOWN 状态使用更高的阈值（6次），其他状态保持4次
+                const staleThreshold = state === 'UNKNOWN' ? 6 : 4
+                this.bot.logger.debug(
+                    this.bot.isMobile,
+                    'LOGIN',
+                    `相同状态计数: ${sameStateCount}/${staleThreshold} 状态为 "${state}"`
+                )
+                if (sameStateCount >= staleThreshold) {
+                    this.bot.logger.warn(
+                        this.bot.isMobile,
+                        'LOGIN',
+                        `在状态 "${state}" 停滞${staleThreshold}次循环，刷新页面`
+                    )
+                    await page.reload({ waitUntil: 'domcontentloaded' })
+                    await this.bot.utils.wait(3000)
+                    sameStateCount = 0
+                    previousState = 'UNKNOWN'
+                    continue
+                }
+            } else {
+                sameStateCount = 0
+            }
+            previousState = state
+
+            if (state === 'LOGGED_IN') {
+                this.bot.logger.info(this.bot.isMobile, 'LOGIN', '登录成功')
+                break
+            }
+
+            const shouldContinue = await this.handleState(state, page, account)
+            if (!shouldContinue) {
+                throw new Error(`登录失败或中止于状态: ${state}`)
+            }
+
+            await this.bot.utils.wait(1000)
+        }
+
+        if (iteration >= maxIterations) {
+            throw new Error('登录超时: 超过最大迭代次数')
+        }
+
+        await this.finalizeLogin(page, account.email)
     }
 
     private async detectCurrentState(page: Page, account?: Account): Promise<LoginState> {

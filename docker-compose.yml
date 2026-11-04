@@ -32,8 +32,8 @@ services:
             STUCK_PROCESS_TIMEOUT_HOURS: '8'
 
         # 资源限制
-        mem_limit: 3.5g
-        memswap_limit: 3.5g
+        mem_limit: 5g
+        memswap_limit: 6g
         mem_reservation: 512m
         cpus: 4
         # 浏览器需要共享内存
