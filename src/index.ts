@@ -314,8 +314,67 @@ export class MicrosoftRewardsBot {
         const allAccountStats: AccountStats[] = []
         let hadWorkerFailure = false
 
+        // ⚠️ 监听必须在 fork 之前挂好。
+        // 错峰启动是在 fork 循环里 await 十几到几十分钟，先启动的 worker 经常在这期间就跑完了；
+        // 旧实现把 cluster.on('exit') 注册在循环结束之后，这期间退出的 worker 事件直接丢弃，
+        // activeWorkers 永远减不到 0，主进程空等到 run_daily.sh 的 8 小时超时被杀。
+        // 2026-12-02 实证：第一个 worker 08:53:54 退出，而最后一个 fork 08:58:16 才注册监听。
+        const onWorkerExit = async (worker: Worker, code?: number, signal?: string): Promise<void> => {
+            const pid = worker.process?.pid
+            const key = pid ?? worker.id
+
+            if (this.exitedWorkers.includes(key)) {
+                return
+            }
+
+            this.exitedWorkers.push(key)
+            this.activeWorkers -= 1
+
+            // exit 0 = good, exit 1 = crash
+            const failed = (code ?? 0) !== 0 || Boolean(signal)
+            if (failed) {
+                hadWorkerFailure = true
+            }
+
+            this.logger.warn(
+                'main',
+                'CLUSTER-WORKER-EXIT',
+                `工作进程 ${pid ?? '?'} 退出 | 代码: ${code ?? '无'} | 信号: ${signal ?? '无'} | 活跃工作进程: ${this.activeWorkers}`
+            )
+
+            if (this.activeWorkers <= 0) {
+                const totalCollectedPoints = allAccountStats.reduce((sum, s) => sum + s.collectedPoints, 0)
+                const totalInitialPoints = allAccountStats.reduce((sum, s) => sum + s.initialPoints, 0)
+                const totalFinalPoints = allAccountStats.reduce((sum, s) => sum + s.finalPoints, 0)
+                const totalDurationMinutes = ((Date.now() - runStartTime) / 1000 / 60).toFixed(1)
+
+                this.logger.info(
+                    'main',
+                    'RUN-END',
+                    `所有账户已完成 | 已处理账户: ${allAccountStats.length} | 总获得积分: +${totalCollectedPoints} | 原总积分: ${totalInitialPoints} → 新总积分: ${totalFinalPoints} | 总运行时间: ${totalDurationMinutes}分钟`,
+                    'green'
+                )
+
+                await cleanupAllBrowsers()
+                await flushAllWebhooks()
+
+                process.exit(hadWorkerFailure ? 1 : 0)
+            }
+        }
+
+        cluster.on('disconnect', worker => {
+            const pid = worker.process?.pid
+            this.logger.warn('main', 'CLUSTER-WORKER-DISCONNECT', `工作进程 ${pid ?? '?'} 已断开连接`)
+        })
+
         for (const chunk of accountChunks) {
             const worker = cluster.fork()
+
+            // 每个 worker 在 fork 后立刻挂 exit 监听：彻底消除「监听注册晚于 worker 退出」的丢事件窗口
+            worker.on('exit', (exitCode: number, exitSignal: string) => {
+                void onWorkerExit(worker, exitCode, exitSignal)
+            })
+
             worker.send?.({ chunk, runStartTime })
 
             worker.on('message', (msg: { __ipcLog?: IpcLog; __stats?: AccountStats[] }) => {
@@ -352,55 +411,9 @@ export class MicrosoftRewardsBot {
             }
         }
 
-        const onWorkerExit = async (worker: Worker, code?: number, signal?: string): Promise<void> => {
-            const { pid } = worker.process
-
-            if (!pid || this.exitedWorkers.includes(pid)) {
-                return
-            }
-
-            this.exitedWorkers.push(pid)
-            this.activeWorkers -= 1
-
-            // exit 0 = good, exit 1 = crash
-            const failed = (code ?? 0) !== 0 || Boolean(signal)
-            if (failed) {
-                hadWorkerFailure = true
-            }
-
-            this.logger.warn(
-                'main',
-                'CLUSTER-WORKER-EXIT',
-                `工作进程 ${pid} 退出 | 代码: ${code ?? '无'} | 信号: ${signal ?? '无'} | 活跃工作进程: ${this.activeWorkers}`
-            )
-
-            if (this.activeWorkers <= 0) {
-                const totalCollectedPoints = allAccountStats.reduce((sum, s) => sum + s.collectedPoints, 0)
-                const totalInitialPoints = allAccountStats.reduce((sum, s) => sum + s.initialPoints, 0)
-                const totalFinalPoints = allAccountStats.reduce((sum, s) => sum + s.finalPoints, 0)
-                const totalDurationMinutes = ((Date.now() - runStartTime) / 1000 / 60).toFixed(1)
-
-                this.logger.info(
-                    'main',
-                    'RUN-END',
-                    `所有账户已完成 | 已处理账户: ${allAccountStats.length} | 总获得积分: +${totalCollectedPoints} | 原总积分: ${totalInitialPoints} → 新总积分: ${totalFinalPoints} | 总运行时间: ${totalDurationMinutes}分钟`,
-                    'green'
-                )
-
-                await cleanupAllBrowsers()
-                await flushAllWebhooks()
-
-                process.exit(hadWorkerFailure ? 1 : 0)
-            }
-        }
-
+        // 兜底：cluster 级监听（worker 级已覆盖，靠 exitedWorkers 去重）
         cluster.on('exit', (worker, code, signal) => {
             void onWorkerExit(worker, code ?? undefined, signal ?? undefined)
-        })
-
-        cluster.on('disconnect', worker => {
-            const pid = worker.process?.pid
-            this.logger.warn('main', 'CLUSTER-WORKER-DISCONNECT', `工作进程 ${pid ?? '?'} 已断开连接`)
         })
     }
 
