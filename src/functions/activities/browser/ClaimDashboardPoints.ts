@@ -23,6 +23,12 @@ import type { MicrosoftRewardsBot } from '../../../index'
  *      全 miss、0 次成功）。
  *   6. **2026-11-04：点击卡片会偶发不生效**（React Aria pressable），必须按"抽屉里出现可点的
  *      确认按钮"作为成功判据，最多重试 3 次，不能点一次就放弃。
+ *   7. **2026-12-02：必须同时支持英文界面**。`userData.langCode` 恒为 `'en'`（index.ts 构造时写死，
+ *      从没从账号读取过），所以这里拼出来的 URL 是 `setlang=en`，微软返回**英文版仪表盘**：
+ *      卡片文案是「Ready to claim N Claim」，抽屉确认按钮是「N Claim points」。
+ *      旧代码只认中文「可领取」→ 生产 26 轮全部假阴性（日志 `hasClaimableText=false`，
+ *      页面 head 是 "Dashboard Earn Redeem About ..."）。实测中文页面能领到 774，同一账号
+ *      setlang=en 则永远 miss。
  */
 
 export class ClaimDashboardPoints {
@@ -32,8 +38,11 @@ export class ClaimDashboardPoints {
     /** 可领取卡片（新版是 <button>，个别版本可能是 role=button 容器或 <a>） */
     private static readonly CARD_SELECTORS = [
         'button:has-text("可领取")',
+        'button:has-text("Ready to claim")',
         '[role="button"]:has-text("可领取")',
-        'a:has-text("可领取")'
+        '[role="button"]:has-text("Ready to claim")',
+        'a:has-text("可领取")',
+        'a:has-text("Ready to claim")'
     ] as const
 
     /**
@@ -251,11 +260,12 @@ export class ClaimDashboardPoints {
                 return {
                     title: document.title,
                     path: location.pathname,
-                    hasClaimableText: text.includes('可领取'),
-                    head: text.replace(/\s+/g, ' ').slice(0, 80)
+                    lang: document.documentElement.lang,
+                    hasClaimableText: text.includes('可领取') || /ready to claim/i.test(text),
+                    head: text.replace(/\s+/g, ' ').slice(0, 120)
                 }
             })
-            return `title="${info.title}" path=${info.path} hasClaimableText=${info.hasClaimableText} head="${info.head}"`
+            return `title="${info.title}" lang=${info.lang} path=${info.path} hasClaimableText=${info.hasClaimableText} head="${info.head}"`
         } catch {
             return '页面诊断不可用（page 已关闭）'
         }
@@ -263,7 +273,8 @@ export class ClaimDashboardPoints {
 
     /** 从卡片文案「可领取 N 领取」里解析出可领取积分数；解析不到返回 null */
     private parseClaimablePoints(text: string): number | null {
-        const match = text.match(/可领取\s*([\d,]+)/)
+        // 中文「可领取 N 领取」/ 英文「Ready to claim N Claim」
+        const match = text.match(/可领取\s*([\d,]+)/) ?? text.match(/Ready to claim\s*([\d,]+)/i)
         if (!match?.[1]) return null
         const value = Number(match[1].replace(/,/g, ''))
         return Number.isFinite(value) ? value : null
