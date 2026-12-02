@@ -23,8 +23,9 @@ import type { MicrosoftRewardsBot } from '../../../index'
  *      全 miss、0 次成功）。
  *   6. **2026-11-04：点击卡片会偶发不生效**（React Aria pressable），必须按"抽屉里出现可点的
  *      确认按钮"作为成功判据，最多重试 3 次，不能点一次就放弃。
- *   7. **2026-12-02：必须同时支持英文界面**。`userData.langCode` 恒为 `'en'`（index.ts 构造时写死，
- *      从没从账号读取过），所以这里拼出来的 URL 是 `setlang=en`，微软返回**英文版仪表盘**：
+ *   7. **2026-12-02：必须同时支持英文界面**。历史上 `userData.langCode` 恒为 `'en'`（index.ts 构造时
+ *      写死、从没从账号读取；2026-12-02 已改为按账号赋值、缺省 `zh-hans`），那时拼出来的 URL 是
+ *      `setlang=en`，微软返回**英文版仪表盘**：
  *      卡片文案是「Ready to claim N Claim」，抽屉确认按钮是「N Claim points」。
  *      旧代码只认中文「可领取」→ 生产 26 轮全部假阴性（日志 `hasClaimableText=false`，
  *      页面 head 是 "Dashboard Earn Redeem About ..."）。实测中文页面能领到 774，同一账号

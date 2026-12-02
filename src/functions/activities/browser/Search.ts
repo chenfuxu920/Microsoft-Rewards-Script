@@ -53,7 +53,7 @@ export class Search extends Workers {
 
             const queryCore = new QueryCore(this.bot)
             const locale = (this.bot.userData.geoLocale ?? 'US').toUpperCase()
-            const langCode = (this.bot.userData.langCode ?? 'en').toLowerCase()
+            const langCode = (this.bot.userData.langCode ?? 'zh-hans').toLowerCase()
 
             this.bot.logger.debug(
                 isMobile,

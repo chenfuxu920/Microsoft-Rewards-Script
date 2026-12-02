@@ -171,7 +171,7 @@ export class MicrosoftRewardsBot {
         this.userData = {
             userName: '',
             geoLocale: 'US',
-            langCode: 'en',
+            langCode: 'zh-hans',
             initialPoints: 0,
             currentPoints: 0,
             gainedPoints: 0
@@ -635,6 +635,12 @@ export class MicrosoftRewardsBot {
                     )
                 }
 
+                // 语言：账号级 langCode 优先（accounts.json 写 "langCode": "zh"），缺省简体中文。
+                // 2026-12-02 修复：这里以前从未赋值，userData.langCode 恒为构造函数里的 'en'，
+                // 导致仪表盘 URL 拼成 setlang=en（英文界面），搜索查询也走英文。
+                this.userData.langCode = (account.langCode || 'zh-hans').toLowerCase()
+                this.logger.info('main', 'LANG-CODE', `界面与查询语言: ${this.userData.langCode} | ${accountEmail}`)
+
                 this.userData.initialPoints = data.userStatus.availablePoints
                 this.userData.currentPoints = data.userStatus.availablePoints
                 const initialPoints = this.userData.initialPoints ?? 0
@@ -692,7 +698,7 @@ export class MicrosoftRewardsBot {
                     this.logger.info('main', 'CONTINUOUS-SEARCH', `开始持续搜索阶段 | ${accountEmail}`)
 
                     const locale = (this.userData.geoLocale ?? 'US').toUpperCase()
-                    const langCode = (this.userData.langCode ?? 'en').toLowerCase()
+                    const langCode = (this.userData.langCode ?? 'zh-hans').toLowerCase()
 
                     const queries = await this.queryCore.queryManager({
                         shuffle: true,
